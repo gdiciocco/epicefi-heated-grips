@@ -1,6 +1,6 @@
 # Hardware reference
 
-[Open the editable KiCad schematic](heated-grips.kicad_sch) or [view the PDF](heated-grips.pdf). The diagram shows the V2139 as two blocks to make the power split and logic-level changes visible. The prototype uses the common MCP2515 plus TJA1050 version with an 8 MHz crystal. For a module marked 16 MHz, build with `-- -DEXTRA_DTC_OVERLAY_FILE=/path/to/epicefi-heated-grips/overlays/mcp2515-16mhz.overlay`. Check the IC and crystal markings and trace continuity on the actual module. The V2139 marking alone does not establish a PCB revision.
+Open the [KiCad 9 project](heated-grips.kicad_pro) with its local symbol library, or [view the PDF](heated-grips.pdf). The editable [schematic](heated-grips.kicad_sch) passes KiCad electrical rules checking. The diagram shows the V2139 as two blocks to make the power split and logic-level changes visible. The prototype uses the common MCP2515 plus TJA1050 version with an 8 MHz crystal. For a module marked 16 MHz, build with `-- -DEXTRA_DTC_OVERLAY_FILE=/path/to/epicefi-heated-grips/overlays/mcp2515-16mhz.overlay`. Check the IC and crystal markings and trace continuity on the actual module. The V2139 marking alone does not establish a PCB revision.
 
 ## SuperMini wiring
 
