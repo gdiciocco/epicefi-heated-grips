@@ -1,0 +1,6 @@
+/build*/
+/.cache/
+/.venv/
+__pycache__/
+*.kicad_prl
+*.lck
