@@ -13,6 +13,7 @@ Use the nRF52840 SuperMini in the Pro Micro form factor. Confirm the SoC pin num
 | SPI MISO | P1.15 | 17 | V2139 SO |
 | CAN CS | P1.00 | 9 | V2139 CS |
 | CAN interrupt | P0.20 | 6 | V2139 INT, active low |
+| Level button | P0.02 | 18 | Momentary switch to ground through 1 kΩ, with 100 nF at the input |
 | Left NTC | P0.31 / AIN7 | 20 | Left 10 kΩ / NTC divider midpoint |
 | Right NTC | P0.29 / AIN5 | 19 | Right 10 kΩ / NTC divider midpoint |
 | Left PWM | P0.17 | 5 | TC4427A IN A |
@@ -23,6 +24,8 @@ Use the nRF52840 SuperMini in the Pro Micro form factor. Confirm the SoC pin num
 | Ground | GND | 23, 3 or 4 | Common controller ground |
 
 Supply the SuperMini through USB-C VBUS. Leave the Li-ion battery pads and RAW open. Unplug the external USB-C power feed when flashing from a PC. Verify that the board's switched VCC output is on and measures 3.3 V after boot. [SuperMini reference and variants](https://github.com/joric/nrfmicro/wiki/Alternatives#supermini-nrf52840) · [Pro Micro header numbering](https://github.com/joric/nrfmicro/wiki/Pinout) · [Reverse-engineered SuperMini schematic](https://github.com/sasodoma/nrf52840-promicro)
+
+Use a normally open, dry-contact handlebar button wired to P0.02 and controller ground as shown in the schematic. The firmware enables the GPIO pull-up. Keep the low-voltage button wiring separate from the heater power leads.
 
 ## Modify the V2139
 
@@ -43,6 +46,6 @@ The linked modification shows the supply split. The schematic here additionally 
 ## Bench checks
 
 1. With heater power disconnected, verify 3.3 V and 5 V, ground continuity, both logic translators and the USB-only/vehicle power paths. Confirm that both gate outputs stay low at reset and in the bootloader.
-2. Confirm CAN reception and the status stream. Use known resistors in place of the NTCs to exercise both inputs, including open and short. Verify that absent calibration or commands keep the outputs low and that CAN disconnection or bus-off turns off both channels.
+2. Confirm CAN reception and the status stream. Use known resistors in place of the NTCs to exercise both inputs, including open and short. Verify the SuperMini and TunerStudio buttons share one level, that holding the physical button turns both heaters off, and that no level is restored after CAN disconnection or bus-off. Confirm that absent calibration or commands keep the outputs low.
 3. With suitably rated dummy loads and an oscilloscope, verify that both gates are low before and throughout each ADC sampling window. Check the ADC node after the last PWM edge at maximum power. Adjust the settle delay only after measuring the actual response.
 4. Characterize both installed NTCs and verify both targets independently with a reference thermometer on the grips. Check maximum-power, commanded-off, sensor failure and thermal cutoff behavior before installing the prototype on the motorcycle.

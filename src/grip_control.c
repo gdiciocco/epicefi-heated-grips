@@ -17,8 +17,12 @@ static void write_i16_le(uint8_t *bytes, int16_t value)
 
 bool grip_decode_command(const uint8_t data[GRIP_CAN_DLC], struct grip_command *command)
 {
-	if (data == NULL || command == NULL || data[0] != GRIP_CAN_VERSION || data[1] != 0 ||
-	    data[6] != 0 || data[7] != 0) {
+	if (data == NULL || command == NULL || data[0] != GRIP_CAN_VERSION || data[1] > GRIP_ACTION_OFF) {
+		return false;
+	}
+	uint16_t token = (uint16_t)data[6] | ((uint16_t)data[7] << 8);
+	if ((data[1] == GRIP_ACTION_HEARTBEAT && token != 0) ||
+	    (data[1] != GRIP_ACTION_HEARTBEAT && token == 0)) {
 		return false;
 	}
 
@@ -30,9 +34,71 @@ bool grip_decode_command(const uint8_t data[GRIP_CAN_DLC], struct grip_command *
 		}
 	}
 
+	if (data[1] != GRIP_ACTION_HEARTBEAT && (targets[0] != 0 || targets[1] != 0)) {
+		return false;
+	}
+	command->action = data[1];
+	command->token = token;
 	command->target_dc[0] = targets[0];
 	command->target_dc[1] = targets[1];
 	return true;
+}
+
+int16_t grip_level_target(int16_t cap_dc, uint8_t level)
+{
+	if (level == 0 || cap_dc < GRIP_TARGET_MIN_DC || cap_dc > GRIP_TARGET_MAX_DC || level > 4) {
+		return 0;
+	}
+	return (int16_t)(GRIP_TARGET_MIN_DC + ((cap_dc - GRIP_TARGET_MIN_DC) * level) / 4);
+}
+
+bool grip_button_update(struct grip_button *button, bool pressed, int64_t now_ms,
+			bool allowed, bool *turn_off)
+{
+	const int64_t debounce_ms = 30;
+	const int64_t long_press_ms = 650;
+	if (button == NULL || turn_off == NULL) {
+		return false;
+	}
+	*turn_off = false;
+	if (!button->initialized) {
+		button->initialized = true;
+		button->raw_pressed = pressed;
+		button->stable_pressed = pressed;
+		button->raw_changed_ms = now_ms;
+		button->armed = false;
+		return false;
+	}
+	if (!allowed) {
+		button->armed = false;
+	}
+	if (pressed != button->raw_pressed) {
+		button->raw_pressed = pressed;
+		button->raw_changed_ms = now_ms;
+	}
+	if (button->raw_pressed != button->stable_pressed && now_ms - button->raw_changed_ms >= debounce_ms) {
+		button->stable_pressed = button->raw_pressed;
+		if (button->stable_pressed) {
+			button->pressed_since_ms = now_ms;
+			button->long_press_handled = false;
+		} else {
+			if (button->armed && allowed && !button->long_press_handled) {
+				return true;
+			}
+			button->armed = allowed;
+		}
+	}
+	if (!button->stable_pressed && !button->raw_pressed &&
+	    now_ms - button->raw_changed_ms >= debounce_ms) {
+		button->armed = allowed;
+	}
+	if (button->stable_pressed && button->armed && allowed && !button->long_press_handled &&
+	    now_ms - button->pressed_since_ms >= long_press_ms) {
+		button->long_press_handled = true;
+		*turn_off = true;
+		return true;
+	}
+	return false;
 }
 
 void grip_encode_status(const struct grip_status *status, uint8_t data[GRIP_CAN_DLC])
@@ -40,7 +106,7 @@ void grip_encode_status(const struct grip_status *status, uint8_t data[GRIP_CAN_
 	data[0] = GRIP_CAN_VERSION;
 	data[1] = status->state[0];
 	data[2] = status->state[1];
-	data[3] = 0;
+	data[3] = status->level;
 	write_i16_le(&data[4], status->temperature_dc[0]);
 	write_i16_le(&data[6], status->temperature_dc[1]);
 }

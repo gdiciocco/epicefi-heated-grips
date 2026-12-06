@@ -1,6 +1,7 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/adc.h>
 #include <zephyr/drivers/can.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/pwm.h>
 #include <zephyr/drivers/watchdog.h>
 #include <zephyr/kernel.h>
@@ -14,18 +15,19 @@
 
 LOG_MODULE_REGISTER(grip_controller, LOG_LEVEL_INF);
 
-#define ADC_NODE DT_PATH(zephyr_user)
+#define GRIPS_NODE DT_PATH(zephyr_user)
 #define GRIP_PWM_PERIOD PWM_HZ(GRIP_PWM_FREQUENCY_HZ)
 #define ADC_FULL_SCALE 4095
 #define ADC_SAMPLE_COUNT 4
 #define CAN_RX_QUEUE_LENGTH 8
 
-static const struct adc_dt_spec adc_left = ADC_DT_SPEC_GET_BY_IDX(ADC_NODE, 0);
-static const struct adc_dt_spec adc_right = ADC_DT_SPEC_GET_BY_IDX(ADC_NODE, 1);
+static const struct adc_dt_spec adc_left = ADC_DT_SPEC_GET_BY_IDX(GRIPS_NODE, 0);
+static const struct adc_dt_spec adc_right = ADC_DT_SPEC_GET_BY_IDX(GRIPS_NODE, 1);
 static const struct pwm_dt_spec pwm_left = PWM_DT_SPEC_GET(DT_ALIAS(grip_left_pwm));
 static const struct pwm_dt_spec pwm_right = PWM_DT_SPEC_GET(DT_ALIAS(grip_right_pwm));
 static const struct device *const can_dev = DEVICE_DT_GET(DT_NODELABEL(can0));
 static const struct device *const watchdog_dev = DEVICE_DT_GET(DT_ALIAS(watchdog0));
+static const struct gpio_dt_spec level_button = GPIO_DT_SPEC_GET(GRIPS_NODE, grip_button_gpios);
 
 struct received_command {
 	struct grip_command command;
@@ -161,6 +163,88 @@ static int init_watchdog(int *watchdog_channel)
 	return error;
 }
 
+struct grip_controls {
+	struct received_command target;
+	struct grip_button button;
+	bool have_heartbeat;
+	bool bus_was_active;
+	uint8_t level;
+	uint16_t last_action_token;
+};
+
+static bool heartbeat_fresh(const struct grip_controls *controls, int64_t now_ms)
+{
+	return controls->have_heartbeat && now_ms - controls->target.received_at_ms < GRIP_COMMAND_TIMEOUT_MS;
+}
+
+static bool grip_caps_enabled(const struct grip_controls *controls)
+{
+	return controls->target.command.target_dc[0] != 0 || controls->target.command.target_dc[1] != 0;
+}
+
+static void reset_selector(struct grip_controls *controls)
+{
+	controls->level = 0;
+	controls->last_action_token = 0;
+	controls->button.armed = false;
+}
+
+static bool update_controls(struct grip_controls *controls)
+{
+	bool can_ready = bus_active();
+	if (!can_ready || !controls->bus_was_active) {
+		controls->have_heartbeat = false;
+		reset_selector(controls);
+		k_msgq_purge(&can_rx_queue);
+	} else {
+		for (unsigned int i = 0; i < CAN_RX_QUEUE_LENGTH; ++i) {
+			struct received_command incoming;
+			if (k_msgq_get(&can_rx_queue, &incoming, K_NO_WAIT) != 0) {
+				break;
+			}
+			bool was_fresh = heartbeat_fresh(controls, incoming.received_at_ms);
+			if (incoming.command.action == GRIP_ACTION_HEARTBEAT) {
+				controls->target = incoming;
+				controls->have_heartbeat = true;
+				/* A fresh heartbeat after a lease gap starts with the selector off. */
+				if (!was_fresh || !grip_caps_enabled(controls)) {
+					reset_selector(controls);
+				}
+			} else if (incoming.command.token != controls->last_action_token) {
+				if (incoming.command.action == GRIP_ACTION_OFF) {
+					controls->level = 0;
+					controls->last_action_token = incoming.command.token;
+				} else if (was_fresh && grip_caps_enabled(controls)) {
+					controls->level = (controls->level + 1u) % 5u;
+					controls->last_action_token = incoming.command.token;
+				}
+			}
+		}
+	}
+	controls->bus_was_active = can_ready;
+
+	int64_t now = k_uptime_get();
+	bool lease_fresh = heartbeat_fresh(controls, now);
+	if (!lease_fresh) {
+		controls->have_heartbeat = false;
+		reset_selector(controls);
+	}
+	const bool allowed = can_ready && lease_fresh && grip_caps_enabled(controls);
+	int button_value = gpio_pin_get_dt(&level_button);
+	if (button_value < 0) {
+		controls->button = (struct grip_button){ 0 };
+	} else {
+		bool turn_off;
+		if (grip_button_update(&controls->button, button_value != 0, now, allowed, &turn_off)) {
+			controls->level = turn_off ? 0 : (controls->level + 1u) % 5u;
+		}
+	}
+	if (!allowed || controls->level == 0) {
+		(void)heaters_off();
+	}
+	return can_ready;
+}
+
 int main(void)
 {
 	bool pwm_ready = device_is_ready(pwm_left.dev) && device_is_ready(pwm_right.dev);
@@ -175,6 +259,10 @@ int main(void)
 		LOG_ERR("Watchdog initialization failed");
 		return 0;
 	}
+	if (!gpio_is_ready_dt(&level_button) || gpio_pin_configure_dt(&level_button, GPIO_INPUT) != 0) {
+		LOG_ERR("Grip level button initialization failed");
+		return 0;
+	}
 
 	struct can_filter command_filter = {
 		.id = GRIP_CAN_COMMAND_ID,
@@ -186,27 +274,13 @@ int main(void)
 		return 0;
 	}
 
-	struct received_command target = { 0 };
-	bool have_command = false;
-	bool was_bus_active = true;
+	struct grip_controls controls = { .bus_was_active = true };
 	int64_t last_adc_log_ms = 0;
 	uint16_t raw_adc[2] = { 0, 0 };
 
 	while (true) {
 		int64_t next_sample_ms = k_uptime_get() + GRIP_SAMPLE_INTERVAL_MS;
-		bool can_ready = bus_active();
-		if (!can_ready || !was_bus_active) {
-			have_command = false;
-			k_msgq_purge(&can_rx_queue);
-		} else {
-			for (unsigned int i = 0; i < CAN_RX_QUEUE_LENGTH; ++i) {
-				if (k_msgq_get(&can_rx_queue, &target, K_NO_WAIT) != 0) {
-					break;
-				}
-				have_command = true;
-			}
-		}
-		was_bus_active = can_ready;
+		(void)update_controls(&controls);
 
 		/* Allow one PWM period to elapse before starting the analog settling time. */
 		if (!heaters_off()) {
@@ -214,7 +288,7 @@ int main(void)
 				.state = { GRIP_STATE_CONTROLLER_FAULT, GRIP_STATE_CONTROLLER_FAULT },
 				.temperature_dc = { GRIP_TEMPERATURE_INVALID_DC, GRIP_TEMPERATURE_INVALID_DC },
 			};
-			if (can_ready) {
+			if (controls.bus_was_active) {
 				(void)send_status(&fault_status);
 			}
 			/* A failed attempt to turn PWM off must not keep the watchdog alive. */
@@ -228,16 +302,13 @@ int main(void)
 			update_temperature(0, &temperature_c[0], &raw_adc[0]),
 			update_temperature(1, &temperature_c[1], &raw_adc[1]),
 		};
-		/* The bus or command lease can expire while the ADC is sampling. */
-		can_ready = can_ready && bus_active();
-		if (!can_ready) {
-			have_command = false;
-			was_bus_active = false;
-		}
+		/* Check for a level change or lease expiry before restoring either PWM. */
+		bool can_ready = update_controls(&controls);
 		int64_t now = k_uptime_get();
-		bool command_fresh = have_command && now - target.received_at_ms < GRIP_COMMAND_TIMEOUT_MS;
+		bool command_fresh = heartbeat_fresh(&controls, now);
 		struct grip_status status = {
 			.state = { GRIP_STATE_OFF, GRIP_STATE_OFF },
+			.level = controls.level,
 			.temperature_dc = { GRIP_TEMPERATURE_INVALID_DC, GRIP_TEMPERATURE_INVALID_DC },
 		};
 		uint8_t duty[2] = { 0, 0 };
@@ -245,9 +316,10 @@ int main(void)
 			if (valid[i]) {
 				status.temperature_dc[i] = (int16_t)lrintf(temperature_c[i] * 10.0f);
 			}
+			const int16_t target_dc = grip_level_target(controls.target.command.target_dc[i], controls.level);
 			if (!command_fresh) {
 				status.state[i] = GRIP_STATE_COMMAND_TIMEOUT;
-			} else if (target.command.target_dc[i] == 0) {
+			} else if (target_dc == 0) {
 				status.state[i] = GRIP_STATE_OFF;
 			} else if (ntc_calibration[i].resistance_at_25c_ohms <= 0.0f ||
 				   ntc_calibration[i].beta_kelvin <= 0.0f) {
@@ -257,7 +329,7 @@ int main(void)
 			} else if (temperature_c[i] >= GRIP_OVERTEMP_C) {
 				status.state[i] = GRIP_STATE_OVERTEMP;
 			} else {
-				float target_c = (float)target.command.target_dc[i] / 10.0f;
+				float target_c = (float)target_dc / 10.0f;
 				if (temperature_c[i] < target_c - GRIP_HEATING_INTENT_MARGIN_C) {
 					status.state[i] = GRIP_STATE_HEATING;
 					duty[i] = grip_control_duty(temperature_c[i], target_c);
@@ -288,8 +360,12 @@ int main(void)
 		}
 		if (duty[0] != 0 || duty[1] != 0) {
 			/* Start blanking by the time the command expires, even between samples. */
-			next_sample_ms = MIN(next_sample_ms, target.received_at_ms + GRIP_COMMAND_TIMEOUT_MS);
+			next_sample_ms = MIN(next_sample_ms, controls.target.received_at_ms + GRIP_COMMAND_TIMEOUT_MS);
 		}
-		k_sleep(K_TIMEOUT_ABS_MS(next_sample_ms));
+		while (k_uptime_get() < next_sample_ms) {
+			int64_t poll_deadline_ms = MIN(next_sample_ms, k_uptime_get() + 10);
+			k_sleep(K_TIMEOUT_ABS_MS(poll_deadline_ms));
+			(void)update_controls(&controls);
+		}
 	}
 }
